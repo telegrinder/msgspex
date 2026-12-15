@@ -1,9 +1,10 @@
 import dataclasses
 import keyword
+import threading
 import types
 import typing
 import warnings
-from functools import cache, wraps
+from functools import wraps
 from reprlib import recursive_repr
 
 import msgspec
@@ -26,6 +27,23 @@ _EMPTY_MAPPING_PROXY: typing.Final = types.MappingProxyType(dict[str, typing.Any
 _EMPTY_FROZENSET = frozenset[typing.Any]()
 _FROM_CALL_SENTINEL: typing.Final = object()
 _MARK_MODEL_WARNED_DEPRECATION_ATTR: typing.Final = "__model_warned_deprecation__"
+_MODEL_INIT_LOCK: typing.Final = threading.RLock()
+_MODEL_DEPRECATION_LOCK: typing.Final = threading.RLock()
+
+
+def _get_fields_by_meta(
+    fields: typing.Mapping[str, msgspec.inspect.Field],
+    meta_key: str,
+    predicate: typing.Callable[[typing.Any], bool] = lambda value: value,
+) -> dict[str, msgspec.inspect.Field]:
+    return {
+        f.name: f
+        for f in fields.values()
+        if isinstance(f.type, msgspec.inspect.Metadata)
+        and f.type.extra  # type: ignore
+        and meta_key in f.type.extra  # type: ignore
+        and predicate(f.type.extra[meta_key]) is True  # type: ignore
+    }
 
 
 def get_fields_by_meta(
@@ -33,14 +51,16 @@ def get_fields_by_meta(
     meta_key: str,
     predicate: typing.Callable[[typing.Any], bool] = lambda value: value,
 ) -> dict[str, msgspec.inspect.Field]:
-    return {
-        f.name: f
-        for f in model.__model_fields__.values()
-        if isinstance(f.type, msgspec.inspect.Metadata)
-        and f.type.extra  # type: ignore
-        and meta_key in f.type.extra  # type: ignore
-        and predicate(f.type.extra[meta_key]) is True  # type: ignore
-    }
+    return _get_fields_by_meta(model.__model_fields__, meta_key, predicate)
+
+
+def _get_deprecation_meta(field: msgspec.inspect.Field) -> tuple[str | None, int | None]:
+    extra = typing.cast("dict[str, typing.Any]", typing.cast("typing.Any", field.type).extra)
+    message = extra.get("deprecation_message")
+    return (
+        None if message in (None, ...) else str(message),
+        typing.cast("int | None", extra.get("deprecation_stacklevel")),
+    )
 
 
 def warn_model_deprecated(*, stacklevel: int) -> typing.Callable[..., typing.Any]:
@@ -136,6 +156,7 @@ class ModelMeta(msgspec.StructMeta):
                 )
 
         namespace["__model_init_default_factory_map__"] = types.MappingProxyType(mapping=init_default_factory_map)
+        namespace["__model_initialized__"] = False
         namespace["__model_warned_meta_deprecated_fields__"] = set()
         cls = msgspec.StructMeta.__new__(mcls, name, bases, namespace, **kwargs)
 
@@ -240,48 +261,64 @@ class Model(msgspec.Struct, metaclass=ModelMeta, dict=True, rename={kw + "_": kw
         )
 
     @classmethod
-    @cache
     def __init_model__(cls) -> None:
-        cls.__model_initialized__ = True
-        cls.__model_warned_deprecation__ = False
-        cls.__model_warned_meta_deprecated_fields__ = set()
-        cls.__model_fields__ = types.MappingProxyType(
-            mapping={f.name: f for f in msgspec.inspect.type_info(cls).fields},  # type: ignore
-        )
-        cls.__model_init_only_fields__ = frozenset(get_fields_by_meta(cls, "init_only"))
-        cls.__model_nullable_optional_fields__ = frozenset(
-            f.name
-            for f in get_fields_by_meta(cls, "nullable").values()
-            if isinstance(f.type.type, msgspec.inspect.CustomType)  # type: ignore
-            and issubclass(f.type.type.cls, Option)  # type: ignore
-        )
-        cls.__model_optional_fields__ = (
-            frozenset(
-                f.name
-                for f in cls.__model_fields__.values()
-                if (isinstance(f.type, msgspec.inspect.CustomType) and issubclass(f.type.cls, Option))  # type: ignore
-                or (
-                    isinstance(f.type, msgspec.inspect.Metadata) and isinstance(f.type.type, msgspec.inspect.CustomType) and issubclass(f.type.type.cls, Option)  # type: ignore
-                )
+        getter = msgspec.StructMeta.__getattribute__
+
+        if getter(cls, "__model_initialized__") is True:
+            return
+
+        with _MODEL_INIT_LOCK:
+            if getter(cls, "__model_initialized__") is True:
+                return
+
+            type_info = typing.cast("typing.Any", msgspec.inspect.type_info(cls))
+            fields: types.MappingProxyType[str, msgspec.inspect.Field] = types.MappingProxyType(
+                mapping={f.name: f for f in type_info.fields},
             )
-            - cls.__model_nullable_optional_fields__
-        )
-        cls.__model_meta_deprecated_fields__ = types.MappingProxyType(
-            mapping={
-                name: (
-                    None if (msg := field.type.extra.get("deprecation_message")) in (None, ...) else str(msg),  # type: ignore
-                    field.type.extra.get("deprecation_stacklevel"),  # type: ignore
+            init_only_fields = frozenset(_get_fields_by_meta(fields, "init_only"))
+            nullable_optional_fields = frozenset(
+                f.name
+                for f in _get_fields_by_meta(fields, "nullable").values()
+                if isinstance(f.type.type, msgspec.inspect.CustomType)  # type: ignore
+                and issubclass(f.type.type.cls, Option)  # type: ignore
+            )
+            optional_fields = (
+                frozenset(
+                    f.name
+                    for f in fields.values()
+                    if (isinstance(f.type, msgspec.inspect.CustomType) and issubclass(f.type.cls, Option))  # type: ignore
+                    or (
+                        isinstance(f.type, msgspec.inspect.Metadata)
+                        and isinstance(f.type.type, msgspec.inspect.CustomType)
+                        and issubclass(f.type.type.cls, Option)  # type: ignore
+                    )
                 )
-                for name, field in get_fields_by_meta(cls, "deprecated").items()
-            },
-        )
-        cls.__model_accessible_fields__ = types.MappingProxyType(
-            mapping={name: f for name, f in cls.__model_fields__.items() if name not in cls.__model_init_only_fields__},
-        )
-        cls.__model_aliases_fields__ = types.MappingProxyType(
-            mapping={name: value.encode_name for name, value in cls.__model_fields__.items()},
-        )
-        cls.__model_deprecated_fields__ = frozenset(name for name, value in cls.__dict__.items() if isinstance(value, property) and is_field_deprecated(value))
+                - nullable_optional_fields
+            )
+            meta_deprecated_fields: types.MappingProxyType[str, tuple[str | None, int | None]] = types.MappingProxyType(
+                mapping={name: _get_deprecation_meta(field) for name, field in _get_fields_by_meta(fields, "deprecated").items()},
+            )
+            accessible_fields = types.MappingProxyType(
+                mapping={name: f for name, f in fields.items() if name not in init_only_fields},
+            )
+            aliases_fields = types.MappingProxyType(
+                mapping={name: value.encode_name for name, value in fields.items()},
+            )
+            deprecated_fields = frozenset(
+                name for name, value in list(getter(cls, "__dict__").items()) if isinstance(value, property) and is_field_deprecated(value)
+            )
+
+            cls.__model_warned_deprecation__ = False
+            cls.__model_warned_meta_deprecated_fields__ = set()
+            cls.__model_fields__ = fields
+            cls.__model_init_only_fields__ = init_only_fields
+            cls.__model_nullable_optional_fields__ = nullable_optional_fields
+            cls.__model_optional_fields__ = optional_fields
+            cls.__model_meta_deprecated_fields__ = meta_deprecated_fields
+            cls.__model_accessible_fields__ = accessible_fields
+            cls.__model_aliases_fields__ = aliases_fields
+            cls.__model_deprecated_fields__ = deprecated_fields
+            cls.__model_initialized__ = True
 
     @classmethod
     def _warn_deprecation_if_deprecated(cls, stacklevel: int = 3, is_from_call: bool = False) -> None:
@@ -295,22 +332,23 @@ class Model(msgspec.Struct, metaclass=ModelMeta, dict=True, rename={kw + "_": kw
 
     @classmethod
     def _warn_deprecated_fields(cls, fields: set[str], stacklevel: int = 1) -> None:
-        deprecated_fields = cls.__model_meta_deprecated_fields__
-        warned_meta_deprecated_fields = cls.__model_warned_meta_deprecated_fields__
-        deprecated = fields & (set(deprecated_fields) - warned_meta_deprecated_fields)
+        with _MODEL_DEPRECATION_LOCK:
+            deprecated_fields = cls.__model_meta_deprecated_fields__
+            warned_meta_deprecated_fields = cls.__model_warned_meta_deprecated_fields__
+            deprecated = fields & (set(deprecated_fields) - warned_meta_deprecated_fields)
 
-        if not deprecated:
-            return
+            if not deprecated:
+                return
 
-        with warnings.catch_warnings(action="module", category=PendingDeprecationWarning):
-            for field in deprecated:
-                message, stacklevel_ = deprecated_fields[field]
-                warnings.warn(
-                    message=message or f"Field `{field}` of `{cls.__name__}` is deprecated and will be removed in future releases.",
-                    category=PendingDeprecationWarning,
-                    stacklevel=stacklevel if stacklevel_ is None else stacklevel_,
-                )
-                warned_meta_deprecated_fields.add(field)
+            with warnings.catch_warnings(action="module", category=PendingDeprecationWarning):
+                for field in deprecated:
+                    message, stacklevel_ = deprecated_fields[field]
+                    warnings.warn(
+                        message=message or f"Field `{field}` of `{cls.__name__}` is deprecated and will be removed in future releases.",
+                        category=PendingDeprecationWarning,
+                        stacklevel=stacklevel if stacklevel_ is None else stacklevel_,
+                    )
+                    warned_meta_deprecated_fields.add(field)
 
     @classmethod
     def initialize(cls, *args: typing.Any, **kwargs: typing.Any) -> typing.Self:

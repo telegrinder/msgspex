@@ -1,3 +1,4 @@
+import threading
 import typing
 from contextlib import contextmanager
 
@@ -41,6 +42,7 @@ class Encoder:
     default_enc_hook: EncHook | None
 
     __slots__ = (
+        "_lock",
         "cast_types",
         "enc_hooks",
         "abstract_enc_hooks",
@@ -48,18 +50,25 @@ class Encoder:
     )
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.cast_types = {}
         self.enc_hooks = {}
         self.abstract_enc_hooks = {}
         self.default_enc_hook = None
 
     def __repr__(self) -> str:
+        with self._lock:
+            cast_types = self.cast_types.copy()
+            enc_hooks = self.enc_hooks.copy()
+            abstract_enc_hooks = self.abstract_enc_hooks.copy()
+            default_enc_hook = self.default_enc_hook
+
         return ("<{}: cast_types={}, enc_hooks={!r}, abstract_enc_hooks={!r}, default_enc_hook={!r}>").format(
             fullname(self),
-            f"<{', '.join(f'{fullname(x)} -> {fullname(y)}' for x, y in self.cast_types.items())}>",
-            self.enc_hooks,
-            self.abstract_enc_hooks,
-            self.default_enc_hook,
+            f"<{', '.join(f'{fullname(x)} -> {fullname(y)}' for x, y in cast_types.items())}>",
+            enc_hooks,
+            abstract_enc_hooks,
+            default_enc_hook,
         )
 
     @contextmanager
@@ -80,27 +89,37 @@ class Encoder:
         )
 
     def add_cast_type(self, t: typing.Any, caster: type[SupportsCast], /) -> None:
-        self.cast_types[t] = caster
+        with self._lock:
+            self.cast_types[t] = caster
 
     def set_default_enc_hook[T: EncHook](self, enc_hook: T, /) -> T:
-        self.default_enc_hook = enc_hook
+        with self._lock:
+            self.default_enc_hook = enc_hook
         return enc_hook
 
     def add_enc_hook[T: EncHook](self, t: typing.Any, /) -> typing.Callable[[T], T]:
         def decorator(func: T, /) -> T:
-            encode_hook = self.enc_hooks.setdefault(get_origin(t), func)
+            with self._lock:
+                encode_hook = self.enc_hooks.setdefault(get_origin(t), func)
             return func if encode_hook is not func else encode_hook  # type: ignore
 
         return decorator
 
     def add_abstract_enc_hook[T: EncHook](self, abstract_type: typing.Any, /) -> typing.Callable[[T], T]:
         def decorator(func: T, /) -> T:
-            return self.abstract_enc_hooks.setdefault(get_origin(abstract_type), func)  # type: ignore
+            with self._lock:
+                return self.abstract_enc_hooks.setdefault(get_origin(abstract_type), func)  # type: ignore
 
         return decorator
 
     def get_abstract_enc_hook(self, subtype: type[typing.Any], /) -> EncHook | None:
-        for abstract, enc_hook in self.abstract_enc_hooks.items():
+        if not self.abstract_enc_hooks:
+            return None
+
+        with self._lock:
+            abstract_enc_hooks = tuple(self.abstract_enc_hooks.items())
+
+        for abstract, enc_hook in abstract_enc_hooks:
             if issubclass(subtype, abstract) or issubclass(type(subtype), abstract):
                 return enc_hook
 
