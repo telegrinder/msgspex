@@ -2,6 +2,7 @@ import builtins
 import inspect
 import os.path
 import sys
+import threading
 import types
 import typing
 
@@ -12,6 +13,8 @@ _BUILTINS: typing.Final[frozenset[typing.Any]] = frozenset(
     x for name in dir(builtins) if getattr((x := getattr(builtins, name)), "__module__", None) == "builtins"
 )
 _CACHE_KEY: typing.Final = "__fullname_cache__"
+_CACHE: typing.Final[dict[typing.Any, str]] = {}
+_CACHE_LOCK: typing.Final = threading.RLock()
 
 
 def _is_builtin(obj: typing.Any, /) -> bool:
@@ -46,25 +49,31 @@ def fullname(obj: typing.Any, /) -> str:
     elif not inspect.isroutine(obj) and not inspect.isgetsetdescriptor(obj) and not isinstance(obj, type) and not inspect.ismodule(obj):
         obj = type(obj)  # type: ignore
 
-    if (name := fullname.__dict__.setdefault(_CACHE_KEY, dict()).get(obj)) is not None:
+    if (name := _CACHE.get(obj)) is not None:
         return name
 
-    if inspect.ismodule(obj):
-        fullname.__dict__[_CACHE_KEY][obj] = name = _module_name(obj)
+    with _CACHE_LOCK:
+        if (name := _CACHE.get(obj)) is not None:
+            return name
+
+        if inspect.ismodule(obj):
+            _CACHE[obj] = name = _module_name(obj)
+            return name
+
+        qualname = obj.__qualname__
+        orig_obj = obj
+
+        if _is_routine_method(obj) or _is_routine_descriptor(obj):
+            obj_cls = obj.__objclass__ if _is_routine_descriptor(obj) else obj.__self__
+            obj = type(obj_cls) if not isinstance(obj_cls, type) else obj_cls
+
+        module: str = getattr(orig_obj, "__module__", None) or obj.__module__
+        module = builtins.__name__ if _is_builtin(obj) and module != builtins.__name__ else _module_name(sys.modules[module])
+
+        _CACHE[orig_obj] = name = ".".join((module, qualname))
         return name
 
-    qualname = obj.__qualname__
-    orig_obj = obj
 
-    if _is_routine_method(obj) or _is_routine_descriptor(obj):
-        obj_cls = obj.__objclass__ if _is_routine_descriptor(obj) else obj.__self__
-        obj = type(obj_cls) if not isinstance(obj_cls, type) else obj_cls
-
-    module: str = getattr(orig_obj, "__module__", None) or obj.__module__
-    module = builtins.__name__ if _is_builtin(obj) and module != builtins.__name__ else _module_name(sys.modules[module])
-
-    fullname.__dict__[_CACHE_KEY][orig_obj] = name = ".".join((module, qualname))
-    return name
-
+fullname.__dict__[_CACHE_KEY] = _CACHE
 
 __all__ = ("fullname",)

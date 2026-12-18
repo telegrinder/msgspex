@@ -1,5 +1,6 @@
 import dataclasses
 import sys
+import threading
 import types
 import typing
 from annotationlib import Format, ForwardRef, get_annotations
@@ -20,10 +21,13 @@ type AnnotationForm = typing.Any
 
 _UNION_TYPES: typing.Final = frozenset((typing.Union, types.UnionType))
 _CACHED_ANNOTATIONS: typing.Final = dict[SupportsAnnotations, "MappingAnnotations"]()
+_ANNOTATIONS_CACHE_LOCK: typing.Final = threading.Lock()
 
 
 def _cache_annotations(obj: SupportsAnnotations, annotations: dict[str, AnnotationForm], /) -> None:
-    _CACHED_ANNOTATIONS[obj] = MappingAnnotations(annotations)
+    cached_annotations = MappingAnnotations(annotations)
+    with _ANNOTATIONS_CACHE_LOCK:
+        _CACHED_ANNOTATIONS[obj] = cached_annotations
 
 
 def _get_cached_annotations(obj: SupportsAnnotations, /) -> MappingAnnotations | None:

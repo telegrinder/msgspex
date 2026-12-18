@@ -1,3 +1,4 @@
+import threading
 import typing
 from contextlib import contextmanager
 
@@ -34,19 +35,25 @@ class Decoder:
     abstract_dec_hooks: dict[typing.Any, DecHook]
     default_dec_hook: DecHook | None
 
-    __slots__ = ("dec_hooks", "abstract_dec_hooks", "default_dec_hook")
+    __slots__ = ("_lock", "dec_hooks", "abstract_dec_hooks", "default_dec_hook")
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.dec_hooks = {}
         self.abstract_dec_hooks = {}
         self.default_dec_hook = None
 
     def __repr__(self) -> str:
+        with self._lock:
+            dec_hooks = self.dec_hooks.copy()
+            abstract_dec_hooks = self.abstract_dec_hooks.copy()
+            default_dec_hook = self.default_dec_hook
+
         return "<{}: dec_hooks={!r}, abstract_dec_hooks={!r}, default_dec_hook={!r}>".format(
             fullname(self),
-            self.dec_hooks,
-            self.abstract_dec_hooks,
-            self.default_dec_hook,
+            dec_hooks,
+            abstract_dec_hooks,
+            default_dec_hook,
         )
 
     @typing.overload
@@ -98,22 +105,31 @@ class Decoder:
 
     def add_dec_hook[T: DecHook](self, t: typing.Any, /) -> typing.Callable[[T], T]:
         def decorator(func: T, /) -> T:
-            return self.dec_hooks.setdefault(get_origin(t), func)  # type: ignore
+            with self._lock:
+                return self.dec_hooks.setdefault(get_origin(t), func)  # type: ignore
 
         return decorator
 
     def set_default_dec_hook[T: DecHook](self, dec_hook: T, /) -> T:
-        self.default_dec_hook = dec_hook
+        with self._lock:
+            self.default_dec_hook = dec_hook
         return dec_hook
 
     def add_abstract_dec_hook[T: DecHook](self, abstract_type: typing.Any, /) -> typing.Callable[[T], T]:
         def decorator(func: T, /) -> T:
-            return self.abstract_dec_hooks.setdefault(get_origin(abstract_type), func)  # type: ignore
+            with self._lock:
+                return self.abstract_dec_hooks.setdefault(get_origin(abstract_type), func)  # type: ignore
 
         return decorator
 
     def get_abstract_dec_hook(self, subtype: type[typing.Any], /) -> DecHook | None:
-        for abstract, dec_hook in self.abstract_dec_hooks.items():
+        if not self.abstract_dec_hooks:
+            return None
+
+        with self._lock:
+            abstract_dec_hooks = tuple(self.abstract_dec_hooks.items())
+
+        for abstract, dec_hook in abstract_dec_hooks:
             if issubclass(subtype, abstract) or issubclass(type(subtype), abstract):
                 return dec_hook
 
